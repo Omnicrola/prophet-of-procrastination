@@ -54,15 +54,19 @@ def _short_name(name: str) -> str:
 
 def _nation_line(n: NationStatus) -> str:
     """Format a single nation row for an embed field."""
-    if n.is_ai:
+    if n.is_eliminated:
+        icon = "☠️"
+    elif n.is_ai:
         icon = "🤖"
     elif n.submitted:
         icon = "✅"
     else:
-        icon = "❌"
+        icon = "❓"
 
     line = f"`{n.position:2d}.` {icon} {n.name}"
-    if n.is_ai:
+    if n.is_eliminated:
+        line += "  *(Eliminated)*"
+    elif n.is_ai:
         line += "  *(AI)*"
     elif n.claimed_by_name:
         line += f"  — {n.claimed_by_name}"
@@ -71,12 +75,14 @@ def _nation_line(n: NationStatus) -> str:
 
 def _nations_field(nations: list[NationStatus]) -> tuple[str, str]:
     """Return (field_name, field_value) for the nations embed field."""
-    active = [n for n in nations if not n.is_ai]
+    active = [n for n in nations if not n.is_ai and not n.is_eliminated]
     ai = [n for n in nations if n.is_ai]
+    eliminated = [n for n in nations if n.is_eliminated]
     submitted = sum(1 for n in active if n.submitted)
 
     ai_note = f", {len(ai)} AI" if ai else ""
-    name = f"Nations ({submitted}/{len(active)} submitted{ai_note})"
+    eliminated_note = f", {len(eliminated)} eliminated" if eliminated else ""
+    name = f"Nations ({submitted}/{len(active)} submitted{ai_note}{eliminated_note})"
 
     ordered = sorted(nations, key=lambda n: n.position)
     value = "\n".join(_nation_line(n) for n in ordered) or "No nation data"
@@ -94,6 +100,9 @@ def _build_status_embed(
     embed = discord.Embed(title=title, color=color)
 
     time_str = state.time_remaining or _format_time(state.time_remaining_seconds)
+    if state.time_remaining_seconds is not None:
+        deadline_ts = int(time.time()) + state.time_remaining_seconds
+        time_str = f"{time_str} (auto-advance <t:{deadline_ts}:t>)"
     embed.add_field(name="⏰ Time Remaining", value=time_str or "unknown", inline=True)
     embed.add_field(name="Game", value=game.alias, inline=True)
 
@@ -116,9 +125,6 @@ def _build_new_turn_embed(game: GameConfig, state: GameState) -> discord.Embed:
         color=discord.Color.blue(),
     )
     time_str = state.time_remaining or _format_time(state.time_remaining_seconds)
-    if state.time_remaining_seconds is not None:
-        deadline_ts = int(time.time()) + state.time_remaining_seconds
-        time_str = f"{time_str} (auto-advance <t:{deadline_ts}:t>)"
     embed.add_field(name="⏰ Time Remaining", value=time_str or "unknown", inline=True)
     embed.add_field(name="Game", value=game.alias, inline=True)
     embed.timestamp = datetime.utcnow()
@@ -197,6 +203,10 @@ class GameMonitor(commands.Cog):
         # Detect new turn before saving so we can compare against the stored number
         new_turn = game.last_turn_number is not None and state.turn_number > game.last_turn_number
 
+        # Snapshot prior elimination state before overwriting, so we can tell who's newly dead
+        previous_nations = await self.db.get_nations_for_game(game.id)
+        previously_eliminated = {n.name for n in previous_nations if n.is_eliminated}
+
         # Persist fresh state (upsert preserves claims and AI flags)
         await self.db.update_game_state(game.id, state.turn_number, datetime.utcnow())
         if state.nations:
@@ -204,6 +214,16 @@ class GameMonitor(commands.Cog):
 
         # Fetch enriched nations (with claims/AI) for notifications
         db_nations = await self.db.get_nations_for_game(game.id)
+
+        # Only announce once we have a prior snapshot to compare against, so nations
+        # that were already dead before the bot started tracking this game don't
+        # all get announced at once on the first poll.
+        if previous_nations:
+            newly_eliminated = [
+                n for n in db_nations if n.is_eliminated and n.name not in previously_eliminated
+            ]
+            if newly_eliminated:
+                await self._announce_eliminations(game, newly_eliminated)
 
         if new_turn:
             await self._notify_new_turn(game, state)
@@ -243,6 +263,19 @@ class GameMonitor(commands.Cog):
                 await channel.send(f"🔔 New turn in **{game.alias}**! {mentions}")
             except discord.HTTPException as exc:
                 logger.warning("Failed to send turn ping for %s: %s", game.alias, exc)
+
+    async def _announce_eliminations(self, game: GameConfig, newly_eliminated: list[NationStatus]) -> None:
+        guild_cfg = await self.db.get_guild(game.guild_id)
+        if not guild_cfg or not guild_cfg.report_channel_id:
+            return
+        channel = self.bot.get_channel(guild_cfg.report_channel_id)
+        if channel is None:
+            return
+        for nation in newly_eliminated:
+            try:
+                await channel.send(f"☠️ **{_short_name(nation.name)}** has been eliminated from **{game.alias}**!")
+            except discord.HTTPException as exc:
+                logger.warning("Failed to send elimination announcement for %s: %s", nation.name, exc)
 
     async def _update_status_embed(
         self, game: GameConfig, state: GameState, db_nations: list[NationStatus], force_new: bool = False
@@ -368,8 +401,8 @@ class GameMonitor(commands.Cog):
             embed.add_field(name=field_name, value=field_value, inline=False)
         embed.timestamp = datetime.utcnow()
 
-        pending = [n for n in db_nations if not n.is_ai and not n.submitted]
-        submitted = [n for n in db_nations if not n.is_ai and n.submitted]
+        pending = [n for n in db_nations if not n.is_ai and not n.is_eliminated and not n.submitted]
+        submitted = [n for n in db_nations if not n.is_ai and not n.is_eliminated and n.submitted]
 
         template = await self.db.get_random_warning_message()
         if template:

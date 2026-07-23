@@ -12,6 +12,7 @@ class NationStatus:
     is_human: bool = True
     position: int = 0            # 1-indexed display order from status page
     is_ai: bool = False          # flagged by players; excluded from "waiting on" count
+    is_eliminated: bool = False  # nation has been defeated; excluded from "waiting on" count
     claimed_by_id: Optional[str] = None    # Discord user snowflake
     claimed_by_name: Optional[str] = None  # Display name at time of claim
     notify: bool = False                   # ping on new turn
@@ -30,8 +31,8 @@ class GameState:
         return [n for n in self.nations if n.is_human]
 
     def active_nations(self) -> list[NationStatus]:
-        """Human-controlled, non-AI nations — the ones we wait on."""
-        return [n for n in self.human_nations() if not n.is_ai]
+        """Human-controlled, non-AI, non-eliminated nations — the ones we wait on."""
+        return [n for n in self.human_nations() if not n.is_ai and not n.is_eliminated]
 
     def submitted_count(self) -> int:
         return sum(1 for n in self.active_nations() if n.submitted)

@@ -77,6 +77,7 @@ class Database:
                 position        INTEGER NOT NULL DEFAULT 0,
                 submitted       INTEGER NOT NULL DEFAULT 0,
                 is_ai           INTEGER NOT NULL DEFAULT 0,
+                is_eliminated   INTEGER NOT NULL DEFAULT 0,
                 claimed_by_id   TEXT,
                 claimed_by_name TEXT,
                 last_updated    TEXT NOT NULL,
@@ -112,6 +113,7 @@ class Database:
             "ALTER TABLE games ADD COLUMN warnings_sent_flags INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE games ADD COLUMN status_message_id INTEGER",
             "ALTER TABLE nation_status ADD COLUMN notify INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE nation_status ADD COLUMN is_eliminated INTEGER NOT NULL DEFAULT 0",
         ]
         for sql in new_columns:
             try:
@@ -382,7 +384,7 @@ class Database:
 
     async def get_nations_for_game(self, game_id: int) -> list[NationStatus]:
         async with self._db.execute(
-            """SELECT nation_name, position, submitted, is_ai, claimed_by_id, claimed_by_name, notify
+            """SELECT nation_name, position, submitted, is_ai, is_eliminated, claimed_by_id, claimed_by_name, notify
                FROM nation_status WHERE game_id = ? ORDER BY position ASC, id ASC""",
             (game_id,),
         ) as cursor:
@@ -391,7 +393,7 @@ class Database:
 
     async def get_nation_by_position(self, game_id: int, position: int) -> Optional[NationStatus]:
         async with self._db.execute(
-            """SELECT nation_name, position, submitted, is_ai, claimed_by_id, claimed_by_name, notify
+            """SELECT nation_name, position, submitted, is_ai, is_eliminated, claimed_by_id, claimed_by_name, notify
                FROM nation_status WHERE game_id = ? AND position = ?""",
             (game_id, position),
         ) as cursor:
@@ -418,13 +420,14 @@ class Database:
         now = _ts(datetime.utcnow())
         await self._db.executemany(
             """INSERT INTO nation_status
-                   (game_id, nation_name, position, submitted, last_updated)
-               VALUES (?, ?, ?, ?, ?)
+                   (game_id, nation_name, position, submitted, is_eliminated, last_updated)
+               VALUES (?, ?, ?, ?, ?, ?)
                ON CONFLICT (game_id, nation_name) DO UPDATE SET
-                   position     = excluded.position,
-                   submitted    = excluded.submitted,
-                   last_updated = excluded.last_updated""",
-            [(game_id, n.name, i + 1, int(n.submitted), now) for i, n in enumerate(nations)],
+                   position      = excluded.position,
+                   submitted     = excluded.submitted,
+                   is_eliminated = excluded.is_eliminated,
+                   last_updated  = excluded.last_updated""",
+            [(game_id, n.name, i + 1, int(n.submitted), int(n.is_eliminated), now) for i, n in enumerate(nations)],
         )
         # Drop rows for nations no longer on the status page (e.g. defeated)
         if nations:
@@ -466,6 +469,7 @@ def _row_to_nation(row: aiosqlite.Row) -> NationStatus:
         submitted=bool(row["submitted"]),
         position=row["position"],
         is_ai=bool(row["is_ai"]),
+        is_eliminated=bool(row["is_eliminated"]),
         claimed_by_id=row["claimed_by_id"],
         claimed_by_name=row["claimed_by_name"],
         notify=bool(row["notify"]),

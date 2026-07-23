@@ -61,6 +61,7 @@ _GREEN_RE = re.compile(r"(#0+[a-fA-F5-9]|green)", re.IGNORECASE)
 _RED_RE = re.compile(r"(#[a-fA-F5-9][0-9a-fA-F]*00|red)", re.IGNORECASE)
 _HUMAN_TYPES = re.compile(r"\b(human|player)\b", re.IGNORECASE)
 _NON_HUMAN_TYPES = re.compile(r"\b(ai|computer|closed|empty|defeated|dead|gone)\b", re.IGNORECASE)
+_ELIMINATED_RE = re.compile(r"\b(eliminated|defeated|dead|gone)\b", re.IGNORECASE)
 
 
 # ── Public API ───────────────────────────────────────────────────────────────
@@ -149,8 +150,12 @@ def _parse_illwinter(soup: BeautifulSoup) -> Optional[GameState]:
         if not nation_name:
             continue
 
-        submitted = status_text.lower() == "turn played"
-        nations.append(NationStatus(name=nation_name, submitted=submitted, is_human=True))
+        status_lower = status_text.lower()
+        submitted = status_lower == "turn played"
+        is_eliminated = "eliminat" in status_lower
+        nations.append(
+            NationStatus(name=nation_name, submitted=submitted, is_human=True, is_eliminated=is_eliminated)
+        )
 
     return GameState(
         game_name=game_name,
@@ -288,8 +293,11 @@ def _generic_nations(soup: BeautifulSoup) -> list[NationStatus]:
         if player_type and _NON_HUMAN_TYPES.search(player_type):
             is_human = False
 
+        is_eliminated = _generic_eliminated(cells)
         submitted = _generic_submitted(cells, row)
-        nations.append(NationStatus(name=nation_name, submitted=submitted, is_human=is_human))
+        nations.append(
+            NationStatus(name=nation_name, submitted=submitted, is_human=is_human, is_eliminated=is_eliminated)
+        )
 
     return nations
 
@@ -301,7 +309,7 @@ def _generic_nation_name(cells: list[Tag]) -> Optional[str]:
             continue
         if _SUBMITTED_POSITIVE.match(text) or _SUBMITTED_NEGATIVE.match(text):
             continue
-        if re.match(r"^(human|ai|closed|defeated|empty|player|turn|era|epithet)$", text, re.IGNORECASE):
+        if re.match(r"^(human|ai|closed|defeated|empty|player|turn|era|epithet|eliminated|dead|gone)$", text, re.IGNORECASE):
             continue
         return text
     return None
@@ -313,6 +321,13 @@ def _generic_player_type(cells: list[Tag]) -> Optional[str]:
         if _HUMAN_TYPES.search(text) or _NON_HUMAN_TYPES.search(text):
             return text
     return None
+
+
+def _generic_eliminated(cells: list[Tag]) -> bool:
+    for cell in cells:
+        if _ELIMINATED_RE.search(cell.get_text(strip=True)):
+            return True
+    return False
 
 
 def _generic_submitted(cells: list[Tag], row: Tag) -> bool:
