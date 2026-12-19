@@ -36,6 +36,22 @@ def _backoff_seconds(consecutive_failures: int) -> int:
     return min(60 * (2 ** min(consecutive_failures - 1, 6)), _MAX_BACKOFF_SECONDS)
 
 
+def _nations_changed(stored: list[NationStatus], scraped: list[NationStatus]) -> bool:
+    """True if the scraped status page differs from what is stored.
+
+    Compares only the fields replace_nations_for_game writes. Scraped nations
+    are stored with 1-based positions in page order, and stored nations come
+    back ordered by position, so the two lists line up index by index.
+    """
+    def key(nations: list[NationStatus], use_page_order: bool) -> list[tuple]:
+        return [
+            (n.name, i + 1 if use_page_order else n.position, n.submitted, n.is_eliminated)
+            for i, n in enumerate(nations)
+        ]
+
+    return key(stored, use_page_order=False) != key(scraped, use_page_order=True)
+
+
 def _format_time(seconds: Optional[int]) -> str:
     if seconds is None:
         return "unknown"
@@ -198,7 +214,11 @@ class GameMonitor(commands.Cog):
                 await self.db.set_failure_notified(game.id)
             return
 
-        await self.db.reset_failure(game.id)
+        # Only write when something actually changed. This runs every minute per
+        # game, and unconditional commits used to churn hundreds of MB of disk
+        # writes a day on the Railway volume for a database of a few KB.
+        if game.consecutive_failures or game.failure_notified:
+            await self.db.reset_failure(game.id)
 
         # Detect new turn before saving so we can compare against the stored number
         new_turn = game.last_turn_number is not None and state.turn_number > game.last_turn_number
@@ -207,13 +227,18 @@ class GameMonitor(commands.Cog):
         previous_nations = await self.db.get_nations_for_game(game.id)
         previously_eliminated = {n.name for n in previous_nations if n.is_eliminated}
 
-        # Persist fresh state (upsert preserves claims and AI flags)
-        await self.db.update_game_state(game.id, state.turn_number, datetime.utcnow())
-        if state.nations:
-            await self.db.replace_nations_for_game(game.id, state.nations)
+        # last_check_time only matters for failure backoff, and the failure
+        # path writes it itself, so a success only needs saving on a turn change.
+        if state.turn_number != game.last_turn_number:
+            await self.db.update_game_state(game.id, state.turn_number, datetime.utcnow())
 
-        # Fetch enriched nations (with claims/AI) for notifications
-        db_nations = await self.db.get_nations_for_game(game.id)
+        # Persist fresh state (upsert preserves claims and AI flags)
+        if state.nations and _nations_changed(previous_nations, state.nations):
+            await self.db.replace_nations_for_game(game.id, state.nations)
+            # Fetch enriched nations (with claims/AI) for notifications
+            db_nations = await self.db.get_nations_for_game(game.id)
+        else:
+            db_nations = previous_nations
 
         # Only announce once we have a prior snapshot to compare against, so nations
         # that were already dead before the bot started tracking this game don't
