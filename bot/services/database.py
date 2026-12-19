@@ -36,6 +36,11 @@ class Database:
     async def initialize(self) -> None:
         self._db = await aiosqlite.connect(self.db_path)
         self._db.row_factory = aiosqlite.Row
+        # WAL reuses one log file instead of creating and deleting a -journal
+        # file on every commit; NORMAL drops most fsyncs (safe with WAL).
+        # Together they cut disk writes on the volume dramatically.
+        await self._db.execute("PRAGMA journal_mode=WAL")
+        await self._db.execute("PRAGMA synchronous=NORMAL")
         await self._create_tables()
         logger.info("Database initialized at %s", self.db_path)
 
